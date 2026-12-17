@@ -2,7 +2,7 @@
   "name": "run-java",
   "displayName": "Java Runner",
   "description": "Run Java main classes from the JDT LS classpath, debug through java-debug, and repair a stuck Java language server",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": "weichongyong",
   "entry": "plugin.lua",
   "api": 1,

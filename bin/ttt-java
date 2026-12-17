@@ -1538,7 +1538,11 @@ def guess_main_class(path):
     return ".".join(tail)
 
 
-def wait_ready(ctl_client, timeout=150, interval=15):
+READY_TIMEOUT = float(os.environ.get("TTT_JAVA_READY_TIMEOUT", "300"))
+CLASSPATH_TIMEOUT = float(os.environ.get("TTT_JAVA_CLASSPATH_TIMEOUT", "240"))
+
+
+def wait_ready(ctl_client, timeout=READY_TIMEOUT, interval=15):
     """Wait for ServiceReady, logging progress so a hang is visible."""
     started = time.time()
     next_note = started
@@ -1567,14 +1571,25 @@ def prepare_run(root, main_class, project=None):
         ctl_client.call({"op": "ensure"}, timeout=300)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError("ensure failed: %s" % exc) from exc
-    if not wait_ready(ctl_client, timeout=150):
-        raise RuntimeError("jdtls never became ready")
+    if not wait_ready(ctl_client):
+        raise RuntimeError(
+            "the Java language server did not finish starting within %.0fs"
+            % READY_TIMEOUT)
+    # A cold workspace is still importing Maven when the server reports ready,
+    # so keep retrying instead of failing on the first empty answer.
     class_paths, module_paths, matched = [], [], None
-    deadline = time.time() + 90
+    started = time.time()
+    deadline = started + CLASSPATH_TIMEOUT
+    next_note = started + 15
     while time.time() < deadline:
         class_paths, module_paths, matched = resolve_classpath(ctl_client, main_class, project)
         if class_paths or module_paths:
             break
+        now = time.time()
+        if now >= next_note:
+            log("no classpath yet, Maven import still running (%.0fs/%.0fs)\u2026"
+                % (now - started, CLASSPATH_TIMEOUT))
+            next_note = now + 15
         time.sleep(3)
     if not class_paths and not module_paths:
         raise RuntimeError("could not resolve a classpath for %s" % main_class)

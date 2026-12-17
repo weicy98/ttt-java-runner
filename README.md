@@ -148,6 +148,8 @@ ttt-java guess <File.java>         # 从路径推出全限定类名
 | `TTT_JAVA_STATE` | `~/.cache/ttt-java` | 端口/pid/日志 |
 | `TTT_JAVA_JDTLS_DATA` | `~/.cache/jdtls` | Eclipse 工作区根 |
 | `TTT_JAVA_IDLE_EXIT` | `60` | ttt 关闭后 daemon 保留秒数 |
+| `TTT_JAVA_READY_TIMEOUT` | `300` | 等语言服务器就绪的上限（秒）；冷的 Maven 工程第一次会更久 |
+| `TTT_JAVA_CLASSPATH_TIMEOUT` | `240` | 等 Maven 导入完成、能解析出 classpath 的上限（秒） |
 | `TTT_JAVA_ROOT` | 自动 | 强制指定项目根 |
 | `TTT_JAVA_SETTINGS` | ttt 的 settings.json | 读取工具链用 |
 
