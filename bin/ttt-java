@@ -1340,6 +1340,23 @@ def classpath_has_main(entries, main_class):
 
 
 def resolve_classpath(ctl_client, main_class, project):
+    # Let JDT LS locate the project itself first: project names in a Maven
+    # workspace ("groupId-artifactId") differ per importer, so guessing them is
+    # fragile. Passing no project name makes java-debug search by main class.
+    first = ctl_client.call(
+        {"op": "classpath", "mainClass": main_class, "project": None}, timeout=60)
+    result = first.get("result")
+    if result:
+        module_paths, class_paths = [], []
+        if isinstance(result, list) and len(result) >= 2:
+            if isinstance(result[0], list):
+                module_paths = result[0]
+            if isinstance(result[1], list):
+                class_paths = result[1]
+        if classpath_has_main(list(class_paths) + list(module_paths), main_class):
+            log("classpath resolved by main class: %d entries" % len(class_paths))
+            return class_paths, module_paths, None
+
     fallback = None
     for name in project_candidates(ctl_client, project)[:8]:
         res = ctl_client.call(
@@ -1369,21 +1386,40 @@ def resolve_classpath(ctl_client, main_class, project):
     return [], [], None
 
 
-ROOT_MARKERS = (".git", ".mvn", "mvnw", "gradlew", "settings.gradle",
-                "settings.gradle.kts", "pom.xml", "build.gradle")
+VCS_MARKERS = (".git", ".hg", ".svn")
+WORKSPACE_MARKERS = (".mvn", "mvnw", "gradlew", "settings.gradle", "settings.gradle.kts")
+BUILD_MARKERS = ("pom.xml", "build.gradle", "build.gradle.kts")
 
 
 def find_project_root(start):
-    """Nearest directory that looks like a project root."""
-    node = os.path.abspath(start)
+    """Project root for the language server.
+
+    A repository/workspace boundary wins over a build file, so a Maven module
+    inside a reactor uses the whole reactor instead of importing just itself.
+    """
+    start = os.path.abspath(start)
+    ancestors = []
+    node = start
     while True:
-        for marker in ROOT_MARKERS:
-            if os.path.exists(os.path.join(node, marker)):
-                return node
+        ancestors.append(node)
         parent = os.path.dirname(node)
         if parent == node:
-            return os.path.abspath(start)
+            break
         node = parent
+
+    def has(directory, markers):
+        return any(os.path.exists(os.path.join(directory, m)) for m in markers)
+
+    for directory in ancestors:                      # nearest VCS boundary
+        if has(directory, VCS_MARKERS):
+            return directory
+    for directory in ancestors:                      # nearest workspace marker
+        if has(directory, WORKSPACE_MARKERS):
+            return directory
+    for directory in reversed(ancestors):            # outermost build root
+        if has(directory, BUILD_MARKERS):
+            return directory
+    return start
 
 
 def run_dap(root):
