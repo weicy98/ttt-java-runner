@@ -1329,6 +1329,35 @@ def project_candidates(ctl_client, wanted):
     return ordered
 
 
+def workspace_class_dirs(ctl_client):
+    """target/classes (and build/classes) of every project the server imported.
+
+    A reactor module may also exist as an older jar in the local Maven
+    repository; putting the workspace output first keeps newly added classes
+    visible without any project-specific names.
+    """
+    res = ctl_client.call({"op": "projects"})
+    items = res.get("result")
+    if not isinstance(items, list):
+        return []
+    dirs = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        path = item
+        if path.startswith("file://"):
+            from urllib.parse import unquote, urlparse
+            parsed = urlparse(path)
+            path = unquote(parsed.path)
+        elif path.startswith("file:"):
+            path = path[len("file:"):]
+        for candidate in ("target/classes", "build/classes/java/main"):
+            entry = os.path.join(path, candidate)
+            if os.path.isdir(entry) and entry not in dirs:
+                dirs.append(entry)
+    return dirs
+
+
 def classpath_has_main(entries, main_class):
     rel = main_class.replace(".", "/") + ".class"
     for entry in entries:
@@ -1479,13 +1508,14 @@ def run_dap(root):
                         class_paths, module_paths, matched = resolve_classpath(
                             ctl_client, main_class, args.get("projectName"))
                         if matched:
-                            b = ctl_client.call(
-                                {"op": "build", "mainClass": main_class,
-                                 "project": matched}, timeout=600)
-                            if b.get("error"):
-                                log("build reported: %s" % json.dumps(b["error"])[:200])
                             class_paths, module_paths, _ = resolve_classpath(
                                 ctl_client, main_class, matched)
+                        workspace_dirs = workspace_class_dirs(ctl_client)
+                        if workspace_dirs:
+                            seen = set(workspace_dirs)
+                            class_paths = workspace_dirs + [
+                                entry for entry in class_paths if entry not in seen]
+                            log("workspace output first: %d dir(s)" % len(workspace_dirs))
                         if class_paths:
                             args["classPaths"] = class_paths
                         if module_paths:
@@ -1593,15 +1623,25 @@ def prepare_run(root, main_class, project=None):
         time.sleep(3)
     if not class_paths and not module_paths:
         raise RuntimeError("could not resolve a classpath for %s" % main_class)
+    compiled = [entry for entry in list(class_paths) + list(module_paths)
+                if not entry.endswith(".jar")]
+    if compiled and not classpath_has_main(compiled, main_class):
+        raise RuntimeError(
+            "%s is not compiled in this workspace yet; save the file or run "
+            "`mvn -pl <module> -am -DskipTests compile`" % main_class)
+    # No forced workspace build: a JDT build that hits compile errors deletes
+    # the module's output directory, which would remove classes a running JVM
+    # still needs. Rely on autobuild, and fail loudly when the class is missing.
     if matched:
-        # compile like VS Code's java-debug does before launch, otherwise the
-        # JDT builder may still be rewriting target/classes while we start
-        res = ctl_client.call({"op": "build", "mainClass": main_class,
-                               "project": matched}, timeout=600)
-        if res.get("error"):
-            log("build reported: %s" % json.dumps(res["error"])[:200])
         class_paths, module_paths, _ = resolve_classpath(ctl_client, main_class, matched)
-    return list(class_paths) + list(module_paths)
+    full = list(class_paths) + list(module_paths)
+    # Prefer freshly built workspace output over possibly stale reactor jars.
+    workspace_dirs = workspace_class_dirs(ctl_client)
+    if workspace_dirs:
+        seen = set(workspace_dirs)
+        full = workspace_dirs + [entry for entry in full if entry not in seen]
+        log("workspace output first: %d dir(s)" % len(workspace_dirs))
+    return full
 
 
 def run_program(root, main_class, project=None, extra=(), print_cp=False):
