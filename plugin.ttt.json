@@ -1,0 +1,24 @@
+{
+  "name": "run-java",
+  "displayName": "Java Runner",
+  "description": "Run Java main classes from the JDT LS classpath, debug through java-debug, and repair a stuck Java language server",
+  "version": "0.4.0",
+  "author": "weichongyong",
+  "entry": "plugin.lua",
+  "api": 1,
+  "permissions": {
+    "commands": true,
+    "editor.read": true,
+    "fs.read": true,
+    "terminal.control": true,
+    "system.exec": [
+      "ttt-java"
+    ],
+    "settings": true,
+    "settings_keys": [
+      "lsp.servers.java",
+      "debug.adapters.java",
+      "run-java.tttJava"
+    ]
+  }
+}

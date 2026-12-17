@@ -1,0 +1,1664 @@
+#!/usr/bin/env python3
+"""Single-instance JDT LS for ttt, serving both LSP and Java debugging.
+
+Architecture (plan C):
+
+    ttt --LSP(stdio)--> [ttt-java lsp]  --socket-->  daemon --stdio--> jdtls
+    ttt --DAP(listen)--> [ttt-java dap] --socket-->  daemon
+                                     \\--TCP--> java-debug DAP server (inside jdtls)
+
+The daemon owns the only jdtls process. `lsp` is a thin stdio<->socket relay so
+ttt's language client and the debug adapter share one JDT LS workspace, one
+Maven import and one heap.
+
+Usage:
+    ttt-java lsp     # lsp.servers.<java>.command
+    ttt-java dap     # debug.adapters.<java>.command
+"""
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+# Toolchain discovery: environment first, then PATH, then common install
+# locations, so the plugin works on a fresh machine without editing paths.
+JDTLS = ""
+JAVA = ""
+LOMBOK = ""
+JAVA_DEBUG = ""
+
+JDTLS_CANDIDATES = ("~/jdtls", "~/.local/share/jdtls", "~/jdtls-ls",
+                    "/opt/jdtls", "/usr/local/jdtls", "/opt/homebrew/opt/jdtls")
+JAVA_CANDIDATES = ("~/.jdks/*", "~/.sdkman/candidates/java/*",
+                   "~/jdk*", "~/zulu*", "~/graalvm*", "~/java/*",
+                   "/usr/lib/jvm/*", "/opt/java/*", "/usr/local/jdk*",
+                   "/Library/Java/JavaVirtualMachines/*/Contents/Home")
+
+
+def _first_file(paths):
+    for path in paths:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+_SETTINGS_CACHE = {}
+
+
+def ttt_settings():
+    """ttt's settings.json, or {} when it cannot be read.
+
+    Users often configure the Java toolchain there already (Language Tools,
+    lsp.servers.java.settings.java.jdt.ls.java.home, runtimes, debug bundles),
+    so the discovery functions consult it right after the environment.
+    """
+    if "data" in _SETTINGS_CACHE:
+        return _SETTINGS_CACHE["data"]
+    explicit = os.environ.get("TTT_JAVA_SETTINGS")
+    cfg = os.environ.get("TTT_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".config", "ttt")
+    path = explicit or os.path.join(cfg, "settings.json")
+    data = {}
+    try:
+        with open(path) as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        data = {}
+    _SETTINGS_CACHE["data"] = data
+    _SETTINGS_CACHE["path"] = path
+    return data
+
+
+def java_server_settings():
+    data = ttt_settings()
+    try:
+        server = data["lsp"]["servers"]["java"]
+    except (KeyError, TypeError):
+        return {}
+    return server if isinstance(server, dict) else {}
+
+
+def settings_java_homes():
+    """JDK homes named by ttt's Java LSP settings, most specific first."""
+    server = java_server_settings()
+    options = server.get("settings") if isinstance(server.get("settings"), dict) else {}
+    java = options.get("java") if isinstance(options.get("java"), dict) else {}
+    homes = []
+    home = None
+    jdt = java.get("jdt")
+    if isinstance(jdt, dict):
+        ls = jdt.get("ls")
+        if isinstance(ls, dict):
+            inner = ls.get("java")
+            if isinstance(inner, dict):
+                home = inner.get("home")
+    if isinstance(home, str) and home:
+        homes.append(os.path.expanduser(home))
+    runtime = java.get("configuration")
+    if isinstance(runtime, dict):
+        for entry in runtime.get("runtimes") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                homes.append(os.path.expanduser(entry["path"]))
+    return homes
+
+
+def settings_debug_jars():
+    """Bundles (java-debug jar) declared in ttt's Java LSP settings."""
+    server = java_server_settings()
+    options = server.get("initializationOptions")
+    if not isinstance(options, dict):
+        return []
+    bundles = options.get("bundles")
+    if not isinstance(bundles, list):
+        return []
+    return [os.path.expanduser(b) for b in bundles
+            if isinstance(b, str) and b.endswith(".jar")]
+
+
+def settings_jdtls_launcher():
+    """A jdtls launcher configured in ttt, unless it points back at us."""
+    server = java_server_settings()
+    command = server.get("command")
+    if not isinstance(command, list) or not command:
+        return None
+    first = command[0]
+    if not isinstance(first, str) or not first:
+        return None
+    if os.path.basename(first) in ("ttt-java", os.path.basename(sys.argv[0])):
+        return None
+    return first
+
+
+def find_jdtls():
+    env = os.environ.get("TTT_JAVA_JDTLS")
+    if env:
+        return env if os.path.exists(env) else None
+    from_settings = settings_jdtls_launcher()
+    if from_settings:
+        resolved = shutil.which(from_settings) or os.path.expanduser(from_settings)
+        if os.path.exists(resolved):
+            return resolved
+    exe = shutil.which("jdtls")
+    if exe:
+        return exe
+    for base in JDTLS_CANDIDATES:
+        candidate = os.path.join(os.path.expanduser(base), "bin", "jdtls")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def java_major(java_path):
+    """Major version of a java binary, or None when it cannot be read."""
+    try:
+        out = subprocess.check_output([java_path, "-version"], stderr=subprocess.STDOUT,
+                                      timeout=15, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'version "?(\d+)(?:\.(\d+))?', out or "")
+    if not match:
+        return None
+    major = int(match.group(1))
+    if major == 1 and match.group(2):     # 1.8.0_402 -> 8
+        major = int(match.group(2))
+    return major
+
+
+def find_java(min_major=21):
+    """A JDK new enough for JDT LS (21+ by default)."""
+    candidates = []
+    env = os.environ.get("TTT_JAVA_EXECUTABLE")
+    if env:
+        candidates.append(env)
+    for home in settings_java_homes():
+        candidates.append(os.path.join(home, "bin", "java"))
+    home = os.environ.get("JAVA_HOME")
+    if home:
+        candidates.append(os.path.join(home, "bin", "java"))
+    found = shutil.which("java")
+    if found:
+        candidates.append(found)
+    import glob as _glob
+    for pattern in JAVA_CANDIDATES:
+        for base in sorted(_glob.glob(os.path.expanduser(pattern)), reverse=True):
+            candidates.append(os.path.join(base, "bin", "java"))
+    for path in candidates:
+        if not (path and os.path.isfile(path)):
+            continue
+        if not os.access(path, os.X_OK):
+            continue
+        major = java_major(path)
+        if major is None or major >= min_major:
+            return path
+    return None
+
+
+def find_lombok():
+    env = os.environ.get("TTT_JAVA_LOMBOK")
+    if env:
+        return env if os.path.isfile(env) else None
+    import glob as _glob
+    pattern = os.path.expanduser(
+        "~/.m2/repository/org/projectlombok/lombok/*/lombok-*.jar")
+    jars = [j for j in _glob.glob(pattern) if not j.endswith("-sources.jar")]
+    if not jars:
+        return None
+    def version_key(path):
+        parts = re.findall(r"\d+", os.path.basename(path))
+        return [int(p) for p in parts]
+    return sorted(jars, key=version_key)[-1]
+
+
+def find_java_debug(jdtls_path=None):
+    env = os.environ.get("TTT_JAVA_DEBUG_JAR")
+    if env:
+        return env if os.path.isfile(env) else None
+    for jar in settings_debug_jars():
+        if os.path.isfile(jar):
+            return jar
+    import glob as _glob
+    bases = []
+    if jdtls_path:
+        bases.append(os.path.dirname(os.path.dirname(jdtls_path)))
+    bases.extend(os.path.expanduser(b) for b in JDTLS_CANDIDATES)
+    for base in bases:
+        jars = sorted(_glob.glob(os.path.join(base, "java-debug", "*.jar")))
+        if jars:
+            return jars[-1]
+    ext = _glob.glob(os.path.expanduser(
+        "~/.vscode*/extensions/vscjava.vscode-java-debug*/server/*.jar"))
+    return sorted(ext)[-1] if ext else None
+
+
+def find_jdk_for(major):
+    """JAVA_HOME of an installed JDK with exactly this major version."""
+    import glob as _glob
+    homes = list(settings_java_homes())
+    env = os.environ.get("JAVA_HOME")
+    if env:
+        homes.append(env)
+    for pattern in JAVA_CANDIDATES:
+        homes.extend(sorted(_glob.glob(os.path.expanduser(pattern)), reverse=True))
+    for home in homes:
+        java = os.path.join(home, "bin", "java")
+        if not os.path.isfile(java):
+            continue
+        if java_major(java) == major:
+            return home
+    return None
+
+
+def resolve_toolchain(need_debug=False):
+    """Fill the module globals; returns an error message or None."""
+    global JDTLS, JAVA, LOMBOK, JAVA_DEBUG
+    if not JDTLS:
+        JDTLS = find_jdtls() or ""
+    if not JDTLS:
+        return ("cannot find the JDT Language Server. Install eclipse.jdt.ls and put "
+                "`jdtls` on PATH, or set TTT_JAVA_JDTLS=/path/to/bin/jdtls")
+    if not JAVA:
+        JAVA = find_java() or ""
+    if not JAVA:
+        return ("cannot find a JDK 21+ for JDT LS. Install one or set "
+                "JAVA_HOME / TTT_JAVA_EXECUTABLE")
+    if not LOMBOK:
+        LOMBOK = find_lombok() or ""
+    if need_debug and not JAVA_DEBUG:
+        JAVA_DEBUG = find_java_debug(JDTLS) or ""
+    return None
+
+
+STATE_DIR = os.environ.get("TTT_JAVA_STATE", os.path.expanduser("~/.cache/ttt-java"))
+LOG_PATH = os.environ.get("TTT_JAVA_LOG", os.path.join(STATE_DIR, "ttt-java.log"))
+IDLE_EXIT = float(os.environ.get("TTT_JAVA_IDLE_EXIT", "60"))
+INTERNAL_ID = "ttt-java-"
+
+
+def log(msg):
+    sys.stderr.write("[ttt-java] %s\n" % msg)
+    sys.stderr.flush()
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG_PATH, "a") as fh:
+            fh.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def state_key(cwd):
+    import hashlib
+    return hashlib.sha1(os.path.abspath(cwd).encode()).hexdigest()[:16]
+
+
+SHARED_KEY = "shared"
+
+
+def endpoint_files(key):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    return (os.path.join(STATE_DIR, "daemon-%s.port" % key),
+            os.path.join(STATE_DIR, "daemon-%s.pid" % key))
+
+
+def private_key(root):
+    return "p" + state_key(root)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def daemon_pids():
+    """[(key, pid)] for every daemon state file in STATE_DIR."""
+    try:
+        names = sorted(os.listdir(STATE_DIR))
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        if not (name.startswith("daemon-") and name.endswith(".pid")):
+            continue
+        path = os.path.join(STATE_DIR, name)
+        try:
+            with open(path) as fh:
+                pid = int(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+        found.append((name[len("daemon-"):-len(".pid")], pid))
+    return found
+
+
+def daemon_port_files():
+    try:
+        names = sorted(os.listdir(STATE_DIR))
+    except OSError:
+        return []
+    return [n for n in names if n.startswith("daemon-") and n.endswith(".port")]
+
+
+def stop_daemons(timeout=8):
+    """SIGTERM every daemon, then SIGKILL survivors. Returns (stopped, killed)."""
+    import signal
+
+    stopped = []
+    for key, pid in daemon_pids():
+        if pid == os.getpid():
+            continue
+        if not pid_alive(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped.append((key, pid))
+        except OSError:
+            pass
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not any(pid_alive(pid) for _, pid in stopped):
+            break
+        time.sleep(0.2)
+    killed = []
+    for key, pid in stopped:
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.append((key, pid))
+            except OSError:
+                pass
+    return stopped, killed
+
+
+def clear_state():
+    """Remove daemon endpoints and spawn locks (log is kept for postmortems)."""
+    removed = 0
+    try:
+        names = os.listdir(STATE_DIR)
+    except OSError:
+        names = []
+    targets = list(daemon_port_files())
+    targets += [n for n in names if n.startswith("spawn-") and n.endswith(".lock")]
+    targets += ["daemon-%s.pid" % key for key, _ in daemon_pids()]
+    for name in targets:
+        try:
+            os.remove(os.path.join(STATE_DIR, name))
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def jdtls_data_dirs():
+    data_root = os.environ.get(
+        "TTT_JAVA_JDTLS_DATA",
+        os.path.join(os.path.expanduser("~"), ".cache", "jdtls"))
+    try:
+        names = sorted(os.listdir(data_root))
+    except OSError:
+        return []
+    return [os.path.join(data_root, n) for n in names if n.startswith("workspace-ttt")]
+
+
+def clear_jdtls_workspaces():
+    import shutil
+
+    removed = []
+    for path in jdtls_data_dirs():
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path)
+    return removed
+
+
+def recover(hard=False, quiet=False):
+    """Kill every daemon and drop its state so the next start is clean."""
+    stopped, killed = stop_daemons()
+    files = clear_state()
+    workspaces = clear_jdtls_workspaces() if hard else []
+    if not quiet:
+        log("recover: stopped %d daemon(s)%s"
+            % (len(stopped), (", %d force-killed" % len(killed)) if killed else ""))
+        log("recover: removed %d state file(s) from %s" % (files, STATE_DIR))
+        if hard:
+            if workspaces:
+                log("recover: removed JDT LS workspace(s): %s" % ", ".join(workspaces))
+            else:
+                log("recover: no JDT LS workspace to remove")
+            log("recover: the next start re-imports Maven (10-40s)")
+        print("recover: ok")
+    return 0
+
+
+def settings_path(explicit=None):
+    if explicit:
+        return os.path.abspath(explicit)
+    cfg = os.environ.get("TTT_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".config", "ttt")
+    return os.path.join(cfg, "settings.json")
+
+
+def setup(settings_file=None, binary=None, force=False):
+    """Add the Java language server and debug adapter entries if missing."""
+    path = settings_path(settings_file)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = {}
+    if os.path.isfile(path):
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print("cannot read %s: %s" % (path, exc))
+            return 1
+    binary = os.path.abspath(binary or os.path.realpath(__file__))
+    home = None
+    if not resolve_toolchain():
+        home = os.path.dirname(os.path.dirname(JAVA))
+
+    lsp = data.setdefault("lsp", {})
+    servers = lsp.setdefault("servers", {})
+    changed = []
+    if force or "java" not in servers:
+        servers["java"] = {
+            "command": [binary, "lsp"],
+            "languages": {".java": "java"},
+            "rootMarkers": [".git", ".mvn", "mvnw", "gradlew", "settings.gradle", "settings.gradle.kts", "pom.xml", "build.gradle", "build.gradle.kts"],
+            "initializationTimeout": 120000,
+            "settings": {
+                "java": {
+                    "import": {"maven": {"enabled": True}},
+                    "jdt": {"ls": {"java": {"home": home or ""}}},
+                    "references": {"includeDecompiledSources": True},
+                }
+            },
+        }
+        changed.append("lsp.servers.java")
+
+    debug = data.setdefault("debug", {})
+    adapters = debug.setdefault("adapters", {})
+    if force or "java" not in adapters:
+        adapters["java"] = {
+            "command": [binary, "dap"],
+            "transport": "listen",
+            "addressPattern": "^(127\\.0\\.0\\.1:\\d+)$",
+            "languages": ["java"],
+            "markers": ["pom.xml", "build.gradle", "build.gradle.kts"],
+        }
+        changed.append("debug.adapters.java")
+
+    if not changed:
+        print("setup: %s already configures java; nothing to do" % path)
+        print("setup: pass --force to overwrite")
+        return 0
+    with open(path, "w") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    print("setup: wrote %s (%s)" % (path, ", ".join(changed)))
+    print("setup: ttt-java -> %s" % binary)
+    if home:
+        print("setup: JDT LS JDK -> %s" % home)
+    return 0
+
+
+def preflight():
+    """Report whether the daemon(s) look healthy. Exit 0 = usable."""
+    problems = []
+    daemons = daemon_pids()
+    if not daemons:
+        if not quiet_preflight():
+            print("preflight: no daemon running (a new one starts on demand)")
+        return 0
+    for key, pid in daemons:
+        if not pid_alive(pid):
+            problems.append("%s: pid %d is gone (stale state file)" % (key, pid))
+            continue
+        root = probe_daemon_root(key, timeout=2)
+        if root is None:
+            problems.append("%s: pid %d is running but not answering" % (key, pid))
+    for name in daemon_port_files():
+        key = name[len("daemon-"):-len(".port")]
+        if not any(key == k for k, _ in daemons):
+            problems.append("%s: port file without a pid file (stale)" % key)
+    if problems:
+        for line in problems:
+            print("preflight: %s" % line)
+        return 1
+    print("preflight: ok (%d daemon(s))" % len(daemons))
+    return 0
+
+
+def quiet_preflight():
+    return bool(os.environ.get("TTT_JAVA_QUIET"))
+
+
+# ---------------------------------------------------------------- frame codec
+
+class FrameReader:
+    def __init__(self):
+        self.buf = b""
+
+    def feed(self, chunk):
+        self.buf += chunk
+        out = []
+        while True:
+            match = re.match(rb"Content-Length: (\d+)\r\n\r\n", self.buf)
+            if not match:
+                break
+            size = int(match.group(1))
+            end = match.end() + size
+            if len(self.buf) < end:
+                break
+            out.append(self.buf[match.end():end])
+            self.buf = self.buf[end:]
+        return out
+
+
+def encode_frame(payload):
+    return b"Content-Length: %d\r\n\r\n" % len(payload) + payload
+
+
+# ------------------------------------------------------------------- daemon
+
+class Daemon:
+    def __init__(self, root, suffix=""):
+        self.root = root
+        self.suffix = suffix
+        self.jdtls = None
+        self.jdtls_lock = threading.Lock()
+        self.lsp_conn = None
+        self.lsp_lock = threading.Lock()
+        self.internal_seq = 0
+        self.pending = {}
+        self.ready = threading.Event()
+        self.init_result = None
+        self.client_init_id = None
+        # true only when we answered a client's initialize locally (jdtls was
+        # already initialized), so its "initialized" notification must not be
+        # forwarded a second time.
+        self.local_init_pending = False
+        self.init_inflight = False
+        self.init_lock = threading.Lock()
+        self.clients = 0
+        self.last_activity = time.time()
+        self.exit_lock = threading.Lock()
+        self.exiting = False
+
+    # ---- jdtls process
+    def start_jdtls(self):
+        problem = resolve_toolchain(need_debug=True)
+        if problem:
+            log(problem)
+            sys.exit(1)
+        key = self.suffix or SHARED_KEY
+        if key == SHARED_KEY:
+            data_name = "workspace-ttt"
+        else:
+            data_name = "workspace-ttt-" + hashlib.sha1(key.encode()).hexdigest()[:10]
+        data_root = os.environ.get(
+            "TTT_JAVA_JDTLS_DATA",
+            os.path.join(os.path.expanduser("~"), ".cache", "jdtls"))
+        data_dir = os.path.join(data_root, data_name)
+        os.makedirs(data_dir, exist_ok=True)
+        self.data_lock = open(os.path.join(data_dir, ".ttt-java.lock"), "w")
+        # Never block silently: another daemon may hold this Eclipse workspace.
+        deadline = time.time() + 60
+        announced = False
+        while True:
+            try:
+                fcntl.flock(self.data_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not announced:
+                    log("workspace %s is locked by another daemon; waiting" % data_name)
+                    announced = True
+                if time.time() > deadline:
+                    log("gave up waiting for the jdtls workspace lock; "
+                        "run `ttt-java recover` if that daemon is stale")
+                    sys.exit(1)
+                time.sleep(1.0)
+        cmd = [JDTLS, "--java-executable", JAVA]
+        if LOMBOK:
+            cmd.append("--jvm-arg=-javaagent:" + LOMBOK)
+        else:
+            log("lombok jar not found; annotation processing may fail in JDT")
+        cmd += [
+            "--jvm-arg=-Xmx2G",
+            # keep the repo clean and stop JDT from rewriting target/classes while
+            # a debuggee JVM is running
+            "--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=false",
+            "-data", data_dir,
+        ]
+        log("starting jdtls (root=%s data=%s)" % (self.root, data_name))
+        self.jdtls = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=sys.stderr, cwd=self.root)
+        threading.Thread(target=self._read_jdtls, daemon=True).start()
+
+    def _read_jdtls(self):
+        reader = FrameReader()
+        out = self.jdtls.stdout
+        while True:
+            try:
+                chunk = out.read1(65536) if hasattr(out, "read1") else out.read(65536)
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            for frame in reader.feed(chunk):
+                self._dispatch(frame)
+        log("jdtls exited")
+        self.handle_jdtls_exit()
+
+    def cleanup_endpoints(self):
+        for path in endpoint_files(self.suffix or SHARED_KEY):
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def terminate_jdtls(self):
+        if self.jdtls is None:
+            return
+        try:
+            self.jdtls.terminate()
+        except OSError:
+            return
+        try:
+            self.jdtls.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            try:
+                self.jdtls.kill()
+            except OSError:
+                pass
+
+    def handle_jdtls_exit(self, code=0):
+        with self.exit_lock:
+            if self.exiting:
+                return
+            self.exiting = True
+        log("daemon exiting: jdtls is gone")
+        self.cleanup_endpoints()
+        self.terminate_jdtls()
+        os._exit(code)
+
+    def _dispatch(self, payload):
+        try:
+            msg = json.loads(payload)
+        except ValueError:
+            return
+        rid = msg.get("id")
+        if isinstance(rid, str) and rid.startswith(INTERNAL_ID):
+            wait = self.pending.pop(rid, None)
+            if wait:
+                self.responses[rid] = msg
+                wait.set()
+            return
+        # notifications of interest
+        method = msg.get("method")
+        if method == "language/status":
+            params = msg.get("params") or {}
+            if params.get("type") == "ServiceReady":
+                self.ready.set()
+        if "id" in msg and "method" not in msg:
+            # remember the language client's initialize result so a later debug
+            # session does not initialize the same jdtls a second time
+            if rid is not None and rid == self.client_init_id:
+                with self.init_lock:
+                    if self.init_result is None:
+                        self.init_result = msg
+                self.client_init_id = None
+                log("initialize result recorded from language client")
+        with self.lsp_lock:
+            conn = self.lsp_conn
+        if conn is None:
+            # No language client attached (debug-only or `run`): answer server
+            # requests ourselves, otherwise jdtls blocks waiting for
+            # workspace/configuration and never finishes importing Maven.
+            if msg.get("method") and msg.get("id") is not None:
+                result = None
+                if msg["method"] == "workspace/configuration":
+                    items = (msg.get("params") or {}).get("items") or []
+                    result = [None] * len(items)
+                try:
+                    self._write_jdtls({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+                except OSError:
+                    pass
+            return
+        try:
+            conn.sendall(encode_frame(payload))
+        except OSError:
+            with self.lsp_lock:
+                self.lsp_conn = None
+
+    def _write_jdtls(self, payload):
+        if isinstance(payload, dict):
+            payload = json.dumps(payload).encode()
+        try:
+            with self.jdtls_lock:
+                self.jdtls.stdin.write(encode_frame(payload))
+                self.jdtls.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            log("write to jdtls failed: %s" % exc)
+            self.handle_jdtls_exit(1)
+
+    # ---- internal requests (own LSP traffic, invisible to ttt)
+    def request(self, method, params, timeout=600):
+        self.internal_seq += 1
+        rid = "%s%d" % (INTERNAL_ID, self.internal_seq)
+        event = threading.Event()
+        self.pending[rid] = event
+        self._write_jdtls({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        if not event.wait(timeout):
+            self.pending.pop(rid, None)
+            raise TimeoutError(method)
+        self.pending.pop(rid, None)
+        return self.responses.pop(rid, {})
+
+    responses = {}
+
+    # ---- lsp client relay
+    def serve_lsp(self, conn):
+        self.clients += 1
+        self.last_activity = time.time()
+        reader = FrameReader()
+        while True:
+            try:
+                chunk = conn.recv(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.last_activity = time.time()
+            for frame in reader.feed(chunk):
+                frame = self._prepare_client_frame(frame)
+                if frame is not None:
+                    self._write_jdtls(frame)
+        with self.lsp_lock:
+            if self.lsp_conn is conn:
+                self.lsp_conn = None
+        try:
+            conn.close()
+        except OSError:
+            pass
+        self.clients -= 1
+        self.last_activity = time.time()
+        log("lsp client disconnected (daemon exits after %ds idle)" % IDLE_EXIT)
+
+    def ensure_initialized(self, root):
+        """Start jdtls initialization in the background when it has not run yet.
+
+        Returns at once: callers poll `ready` so a hung jdtls shows progress
+        instead of blocking a control connection for minutes.
+        """
+        with self.init_lock:
+            if self.init_result is not None:
+                return True
+            if self.init_inflight:
+                return True
+            self.init_inflight = True
+        threading.Thread(target=self._initialize_async, args=(root,),
+                         daemon=True).start()
+        return True
+
+    def _initialize_async(self, root):
+        try:
+            result = self.request("initialize", {
+                "processId": os.getpid(),
+                "rootUri": "file://" + root,
+                "workspaceFolders": [{"uri": "file://" + root,
+                                      "name": os.path.basename(root) or "workspace"}],
+                "capabilities": {"workspace": {"configuration": True}, "textDocument": {}},
+                "initializationOptions": {"bundles": [JAVA_DEBUG] if JAVA_DEBUG else []},
+            }, timeout=600)
+        except Exception as exc:  # noqa: BLE001
+            log("self initialize failed: %s" % exc)
+            with self.init_lock:
+                self.init_inflight = False
+            return
+        if result.get("error"):
+            log("self initialize error: %s" % json.dumps(result["error"])[:200])
+            with self.init_lock:
+                self.init_inflight = False
+            return
+        with self.init_lock:
+            self.init_result = result
+            self.init_inflight = False
+        self._write_jdtls({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        log("jdtls initialized by daemon")
+
+    def _prepare_client_frame(self, payload):
+        """Inject the java-debug bundle into the client's initialize request."""
+        try:
+            msg = json.loads(payload)
+        except ValueError:
+            return payload
+        # ttt shuts the language client down when it exits; the daemon keeps the
+        # jdtls instance alive for the next session, so answer locally instead of
+        # forwarding shutdown/exit to jdtls.
+        if msg.get("method") in ("shutdown", "exit"):
+            rid = msg.get("id")
+            if rid is not None:
+                with self.lsp_lock:
+                    conn = self.lsp_conn
+                if conn is not None:
+                    try:
+                        conn.sendall(encode_frame(json.dumps(
+                            {"jsonrpc": "2.0", "id": rid, "result": None}).encode()))
+                        log("suppressed client %s" % msg.get("method"))
+                    except OSError:
+                        pass
+            return None
+        if msg.get("method") == "initialized":
+            with self.init_lock:
+                if self.local_init_pending:
+                    self.local_init_pending = False
+                    return None
+        if msg.get("method") != "initialize":
+            return payload
+        with self.init_lock:
+            if self.init_result is not None:
+                # jdtls already initialized by us: answer locally so ttt's
+                # language client still gets a working session.
+                reply = dict(self.init_result)
+                reply["id"] = msg.get("id")
+                with self.lsp_lock:
+                    conn = self.lsp_conn
+                self.local_init_pending = True
+                if conn is not None:
+                    try:
+                        conn.sendall(encode_frame(json.dumps(reply).encode()))
+                        log("initialize: answered locally (jdtls already initialized)")
+                    except OSError:
+                        pass
+                return None
+        params = msg.setdefault("params", {})
+        options = params.get("initializationOptions")
+        if not isinstance(options, dict):
+            options = {}
+        bundles = options.get("bundles")
+        if not isinstance(bundles, list):
+            bundles = []
+        if JAVA_DEBUG and JAVA_DEBUG not in bundles:
+            bundles.append(JAVA_DEBUG)
+        options["bundles"] = bundles
+        params.setdefault("initializationOptions", options)
+        # jdtls exits when its initialize processId disappears ("Parent process
+        # stopped running").  The daemon outlives individual ttt windows, so make
+        # jdtls follow the daemon instead of the language client.
+        params["processId"] = os.getpid()
+        self.client_init_id = msg.get("id")
+        log("initialize: injected java-debug bundle")
+        return json.dumps(msg).encode()
+
+    # ---- control clients
+    def serve_ctl(self, conn, hello):
+        self.clients += 1
+        fh = conn.makefile("rwb")
+
+        def reply(obj):
+            fh.write(json.dumps(obj).encode() + b"\n")
+            fh.flush()
+
+        try:
+            for line in fh:
+                try:
+                    req = json.loads(line)
+                except ValueError:
+                    reply({"error": "bad request"})
+                    continue
+                op = req.get("op")
+                self.last_activity = time.time()
+                try:
+                    if op == "root":
+                        reply({"root": self.root})
+                    elif op == "ready":
+                        reply({"ready": self.ready.is_set()})
+                    elif op == "ensure":
+                        ok = self.ensure_initialized(self.root)
+                        reply({"result": ok})
+                    elif op == "startDebugSession":
+                        # ensure_initialized already ran; ServiceReady may still be
+                        # in flight, so only wait a moment instead of blocking.
+                        self.ready.wait(min(5.0, float(req.get("timeout", 5))))
+                        res = self.request("workspace/executeCommand", {
+                            "command": "vscode.java.startDebugSession", "arguments": []})
+                        reply({"result": res.get("result"), "error": res.get("error")})
+                    elif op == "projects":
+                        res = self.request("workspace/executeCommand", {
+                            "command": "java.project.getAll", "arguments": []})
+                        reply({"result": res.get("result"), "error": res.get("error")})
+                    elif op == "build":
+                        res = self.request("workspace/executeCommand", {
+                            "command": "vscode.java.buildWorkspace",
+                            "arguments": [json.dumps({
+                                "mainClass": req.get("mainClass"),
+                                "projectName": req.get("project"),
+                                "isFullBuild": False,
+                            })]}, timeout=600)
+                        reply({"result": res.get("result"), "error": res.get("error")})
+                    elif op == "classpath":
+                        res = self.request("workspace/executeCommand", {
+                            "command": "vscode.java.resolveClasspath",
+                            "arguments": [req["mainClass"], req.get("project")]}, timeout=30)
+                        reply({"result": res.get("result"), "error": res.get("error")})
+                    else:
+                        reply({"error": "unknown op %r" % op})
+                except Exception as exc:  # noqa: BLE001
+                    reply({"error": str(exc)})
+        except OSError:
+            pass
+        finally:
+            self.clients -= 1
+            self.last_activity = time.time()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def serve_socket(self, sock):
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(None)
+                head = b""
+                while b"\n" not in head:
+                    chunk = conn.recv(1)
+                    if not chunk:
+                        break
+                    head += chunk
+                if not head:
+                    conn.close()
+                    continue
+                hello = json.loads(head.decode())
+                role = hello.get("role")
+                if role == "lsp":
+                    with self.lsp_lock:
+                        busy = self.lsp_conn is not None
+                        if not busy:
+                            self.lsp_conn = conn
+                    if busy:
+                        conn.sendall(b'{"busy": true}\n')
+                        conn.close()
+                        log("rejected second language client (daemon busy)")
+                        continue
+                    conn.sendall(b'{"ok": true}\n')
+                    threading.Thread(target=self.serve_lsp, args=(conn,), daemon=True).start()
+                else:
+                    conn.sendall(b'{"ok": true}\n')
+                    threading.Thread(target=self.serve_ctl, args=(conn, hello), daemon=True).start()
+            except (OSError, ValueError):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def idle_watch(self, port_file=None, pid_file=None):
+        while True:
+            time.sleep(5)
+            if self.clients == 0 and (time.time() - self.last_activity) > IDLE_EXIT:
+                log("idle timeout after %ds, exiting" % IDLE_EXIT)
+                self.cleanup_endpoints()
+                self.terminate_jdtls()
+                os._exit(0)
+
+
+def run_daemon(root, suffix=SHARED_KEY):
+    import signal
+
+    daemon = Daemon(root, suffix)
+
+    def on_signal(signum, _frame):
+        log("signal %d, shutting down" % signum)
+        daemon.cleanup_endpoints()
+        daemon.terminate_jdtls()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    daemon.start_jdtls()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(8)
+    port = sock.getsockname()[1]
+    port_file, pid_file = endpoint_files(daemon.suffix or SHARED_KEY)
+    with open(port_file, "w") as fh:
+        fh.write(str(port))
+    with open(pid_file, "w") as fh:
+        fh.write(str(os.getpid()))
+    log("daemon listening on 127.0.0.1:%d (pid %d)" % (port, os.getpid()))
+    threading.Thread(target=daemon.idle_watch, args=(port_file, pid_file), daemon=True).start()
+    daemon.serve_socket(sock)
+
+
+# ################################################################## client helpers
+
+def connect_key(key, timeout=30):
+    port_file, _ = endpoint_files(key)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(port_file) as fh:
+                port = int(fh.read().strip())
+            conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+            conn.settimeout(None)
+            return conn
+        except (OSError, ValueError):
+            time.sleep(0.2)
+    return None
+
+
+def connect(root, suffix="", timeout=30):
+    return connect_key(suffix or SHARED_KEY, timeout=timeout)
+
+
+def spawn_daemon(root, suffix=""):
+    key = suffix or SHARED_KEY
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock_path = os.path.join(STATE_DIR, "spawn-%s.lock" % key)
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # another process may have started it while we waited for the lock
+        conn = connect_key(key, timeout=1)
+        if conn is not None:
+            return conn
+        log_path = os.path.join(STATE_DIR, "daemon.out")
+        with open(log_path, "ab") as out:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "daemon", root, key],
+                             cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                             start_new_session=True)
+        return connect_key(key, timeout=60)
+
+
+class CtlClient:
+    """Buffered line-based client for the daemon control protocol."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        conn.sendall(json.dumps({"role": "ctl"}).encode() + b"\n")
+        self.fh = conn.makefile("rwb")
+        self.fh.readline()  # ack
+
+    @classmethod
+    def from_acked(cls, conn):
+        self = cls.__new__(cls)
+        self.conn = conn
+        self.fh = conn.makefile("rwb")
+        return self
+
+    def _ask(self, payload, timeout=300):
+        self.fh.write(json.dumps(payload).encode() + b"\n")
+        self.fh.flush()
+        line = self.fh.readline()
+        if not line:
+            raise RuntimeError("daemon closed the connection")
+        return json.loads(line)
+
+    def ready(self, timeout=300):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if self._ask({"op": "ready"}).get("ready"):
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                return False
+            time.sleep(1.0)
+        return False
+
+    def call(self, payload, timeout=300):
+        return self._ask(payload)
+
+
+# ------------------------------------------------------------------ lsp mode
+
+def same_tree(a, b):
+    """True when one path contains the other (same JDT LS workspace)."""
+    a = os.path.abspath(a).rstrip("/") + "/"
+    b = os.path.abspath(b).rstrip("/") + "/"
+    return a.startswith(b) or b.startswith(a)
+
+
+def read_line(conn, timeout=10):
+    """Read one newline-terminated protocol line without buffering extra bytes."""
+    conn.settimeout(timeout)
+    buf = b""
+    try:
+        while b"\n" not in buf:
+            chunk = conn.recv(1)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError:
+        pass
+    finally:
+        conn.settimeout(None)
+    return buf
+
+
+def probe_daemon_root(key, timeout=3):
+    """Ask a daemon its workspace root; returns None when it is not reachable."""
+    conn = connect_key(key, timeout=timeout)
+    if conn is None:
+        return None
+    try:
+        conn.sendall(json.dumps({"role": "ctl"}).encode() + b"\n")
+        ack = read_line(conn, 5)
+        if b"ok" not in ack:
+            return None
+        conn.sendall(json.dumps({"op": "root"}).encode() + b"\n")
+        line = read_line(conn, 10)
+        if not line:
+            return None
+        return json.loads(line).get("root")
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def daemon_key_for(root):
+    """Pick (and if needed start) the daemon that serves this workspace tree."""
+    shared_root = probe_daemon_root(SHARED_KEY)
+    if shared_root is not None:
+        if same_tree(shared_root, root):
+            return SHARED_KEY
+        key = private_key(root)
+        if probe_daemon_root(key, timeout=2) is not None:
+            return key
+        if spawn_daemon(root, key) is not None:
+            return key
+        return None
+    # no live shared daemon: claim it
+    if spawn_daemon(root, SHARED_KEY) is not None:
+        return SHARED_KEY
+    key = private_key(root)
+    if spawn_daemon(root, key) is not None:
+        return key
+    return None
+
+
+def open_ctl(root):
+    """Open a control connection (own fresh socket, role=ctl) for this project."""
+    key = daemon_key_for(root)
+    if key is None:
+        return None, None
+    conn = connect_key(key, timeout=5)
+    if conn is None:
+        conn = spawn_daemon(root, key)
+    if conn is None:
+        return None, key
+    try:
+        conn.sendall(json.dumps({"role": "ctl"}).encode() + b"\n")
+        ack = read_line(conn, 5)
+        if b"ok" not in ack:
+            conn.close()
+            return None, key
+        return CtlClient.from_acked(conn), key
+    except OSError:
+        return None, key
+
+
+def connect_lsp(root, key, timeout=15):
+    conn = connect_key(key, timeout=5)
+    if conn is None:
+        conn = spawn_daemon(root, key)
+    if conn is None:
+        return None, b""
+    try:
+        conn.sendall(json.dumps({"role": "lsp"}).encode() + b"\n")
+    except OSError:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        return None, b""
+    return conn, read_line(conn, timeout)
+
+
+def run_lsp(root):
+    key = daemon_key_for(root)
+    if key is None:
+        log("could not start the jdtls daemon")
+        return 1
+    conn, ack = connect_lsp(root, key)
+    if conn is not None and b"ok" not in ack:
+        if b"busy" not in ack:
+            log("daemon refused lsp role: %r" % ack)
+        try:
+            conn.close()
+        except OSError:
+            pass
+        conn = None
+    if conn is None:
+        # another ttt already owns the shared jdtls: use a private one instead
+        key = private_key(root) + "-" + str(os.getpid())
+        log("shared daemon busy/unavailable, starting private instance (%s)" % key)
+        conn, ack = connect_lsp(root, key, timeout=30)
+        if conn is None or b"ok" not in ack:
+            log("could not start a private daemon: %r" % ack)
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            return 1
+    log("using daemon %s for %s" % (key, root))
+
+    def pump_in():
+        reader = FrameReader()
+        while True:
+            try:
+                chunk = os.read(0, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            for frame in reader.feed(chunk):
+                try:
+                    conn.sendall(encode_frame(frame))
+                except OSError:
+                    return
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=pump_in, daemon=True).start()
+    reader = FrameReader()
+    while True:
+        try:
+            chunk = conn.recv(65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        for frame in reader.feed(chunk):
+            os.write(1, encode_frame(frame))
+    return 0
+
+
+# ------------------------------------------------------------------ dap mode
+
+def project_candidates(ctl_client, wanted):
+    res = ctl_client.call({"op": "projects"})
+    names = []
+    result = res.get("result")
+    if isinstance(result, list):
+        for item in result:
+            if isinstance(item, str):
+                names.append(item.rstrip("/").rsplit("/", 1)[-1])
+            elif isinstance(item, dict):
+                for key in ("name", "uri"):
+                    value = item.get(key)
+                    if isinstance(value, str):
+                        names.append(value.rstrip("/").rsplit("/", 1)[-1])
+                        break
+    ordered, seen = [], set()
+
+    def add(name):
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+
+    if wanted:
+        add(wanted)
+    for name in names:
+        if wanted and (name == wanted or name.endswith("-" + wanted) or wanted in name):
+            add(name)
+    for name in names:
+        add(name)
+    return ordered
+
+
+def classpath_has_main(entries, main_class):
+    rel = main_class.replace(".", "/") + ".class"
+    for entry in entries:
+        if entry.endswith(".jar"):
+            continue
+        if os.path.isfile(os.path.join(entry, rel)):
+            return True
+    return False
+
+
+def resolve_classpath(ctl_client, main_class, project):
+    fallback = None
+    for name in project_candidates(ctl_client, project)[:8]:
+        res = ctl_client.call(
+            {"op": "classpath", "mainClass": main_class, "project": name}, timeout=60)
+        result = res.get("result")
+        if not result:
+            continue
+        module_paths, class_paths = [], []
+        if isinstance(result, list) and len(result) >= 2:
+            if isinstance(result[0], list):
+                module_paths = result[0]
+            if isinstance(result[1], list):
+                class_paths = result[1]
+        if not class_paths and not module_paths:
+            continue
+        if classpath_has_main(class_paths, main_class):
+            log("classpath via project %s: %d entries (contains %s)"
+                % (name, len(class_paths), main_class))
+            return class_paths, module_paths, name
+        if fallback is None:
+            fallback = (name, class_paths, module_paths)
+    if fallback:
+        name, class_paths, module_paths = fallback
+        log("classpath via project %s (main class not on disk): %d entries"
+            % (name, len(class_paths)))
+        return class_paths, module_paths, name
+    return [], [], None
+
+
+ROOT_MARKERS = (".git", ".mvn", "mvnw", "gradlew", "settings.gradle",
+                "settings.gradle.kts", "pom.xml", "build.gradle")
+
+
+def find_project_root(start):
+    """Nearest directory that looks like a project root."""
+    node = os.path.abspath(start)
+    while True:
+        for marker in ROOT_MARKERS:
+            if os.path.exists(os.path.join(node, marker)):
+                return node
+        parent = os.path.dirname(node)
+        if parent == node:
+            return os.path.abspath(start)
+        node = parent
+
+
+def run_dap(root):
+    log("dap client starting (cwd=%s root=%s)" % (os.getcwd(), root))
+    ctl_client, key = open_ctl(root)
+    if ctl_client is None:
+        log("no daemon available")
+        return 1
+    log("using daemon %s" % key)
+    try:
+        ctl_client.call({"op": "ensure"}, timeout=300)
+    except Exception as exc:  # noqa: BLE001
+        log("ensure failed: %s" % exc)
+        return 1
+    if not ctl_client.ready(timeout=300):
+        log("jdtls never became ready")
+        return 1
+    res = ctl_client.call({"op": "startDebugSession"})
+    port = res.get("result")
+    if isinstance(port, dict):
+        port = port.get("port")
+    if not port:
+        log("startDebugSession failed: %s" % json.dumps(res)[:200])
+        return 1
+    log("java-debug DAP server on 127.0.0.1:%s" % port)
+
+    proxy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen(1)
+    sys.stdout.write("127.0.0.1:%s\n" % proxy.getsockname()[1])
+    sys.stdout.flush()
+
+    client, _ = proxy.accept()
+    upstream = socket.create_connection(("127.0.0.1", port))
+    log("DAP client connected")
+
+    def c2s():
+        reader = FrameReader()
+        while True:
+            try:
+                chunk = client.recv(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            for frame in reader.feed(chunk):
+                payload = frame
+                try:
+                    msg = json.loads(frame)
+                except ValueError:
+                    msg = None
+                if msg and msg.get("command") == "launch" and isinstance(msg.get("arguments"), dict):
+                    args = msg["arguments"]
+                    main_class = args.get("mainClass")
+                    if main_class:
+                        class_paths, module_paths, matched = resolve_classpath(
+                            ctl_client, main_class, args.get("projectName"))
+                        if matched:
+                            b = ctl_client.call(
+                                {"op": "build", "mainClass": main_class,
+                                 "project": matched}, timeout=600)
+                            if b.get("error"):
+                                log("build reported: %s" % json.dumps(b["error"])[:200])
+                            class_paths, module_paths, _ = resolve_classpath(
+                                ctl_client, main_class, matched)
+                        if class_paths:
+                            args["classPaths"] = class_paths
+                        if module_paths:
+                            args["modulePaths"] = module_paths
+                        args.setdefault("console", "internalConsole")
+                        log("launch rewritten: mainClass=%s classPaths=%d modulePaths=%d"
+                            % (main_class, len(class_paths), len(module_paths)))
+                        payload = json.dumps(msg).encode()
+                upstream.sendall(encode_frame(payload))
+        try:
+            upstream.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def s2c():
+        reader = FrameReader()
+        while True:
+            try:
+                chunk = upstream.recv(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            for frame in reader.feed(chunk):
+                try:
+                    client.sendall(encode_frame(frame))
+                except OSError:
+                    return
+        try:
+            client.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=c2s, daemon=True).start()
+    s2c()
+    return 0
+
+
+def guess_main_class(path):
+    """.../src/main/java/a/b/C.java -> a.b.C"""
+    parts = os.path.abspath(path).split(os.sep)
+    try:
+        idx = parts.index("java")
+    except ValueError:
+        return None
+    tail = parts[idx + 1:]
+    if not tail or not tail[-1].endswith(".java"):
+        return None
+    tail[-1] = tail[-1][:-5]
+    return ".".join(tail)
+
+
+def wait_ready(ctl_client, timeout=150, interval=15):
+    """Wait for ServiceReady, logging progress so a hang is visible."""
+    started = time.time()
+    next_note = started
+    while time.time() - started < timeout:
+        try:
+            if ctl_client.call({"op": "ready"}).get("ready"):
+                return True
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("daemon stopped responding: %s" % exc) from exc
+        now = time.time()
+        if now >= next_note:
+            log("waiting for the Java language server (%.0fs/%.0fs)\u2026"
+                % (now - started, timeout))
+            next_note = now + interval
+        time.sleep(1.0)
+    return False
+
+
+def prepare_run(root, main_class, project=None):
+    """Resolve a classpath, building first. Raises RuntimeError with a reason."""
+    ctl_client, key = open_ctl(root)
+    if ctl_client is None:
+        raise RuntimeError("no daemon available")
+    log("using daemon %s for %s" % (key, root))
+    try:
+        ctl_client.call({"op": "ensure"}, timeout=300)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("ensure failed: %s" % exc) from exc
+    if not wait_ready(ctl_client, timeout=150):
+        raise RuntimeError("jdtls never became ready")
+    class_paths, module_paths, matched = [], [], None
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        class_paths, module_paths, matched = resolve_classpath(ctl_client, main_class, project)
+        if class_paths or module_paths:
+            break
+        time.sleep(3)
+    if not class_paths and not module_paths:
+        raise RuntimeError("could not resolve a classpath for %s" % main_class)
+    if matched:
+        # compile like VS Code's java-debug does before launch, otherwise the
+        # JDT builder may still be rewriting target/classes while we start
+        res = ctl_client.call({"op": "build", "mainClass": main_class,
+                               "project": matched}, timeout=600)
+        if res.get("error"):
+            log("build reported: %s" % json.dumps(res["error"])[:200])
+        class_paths, module_paths, _ = resolve_classpath(ctl_client, main_class, matched)
+    return list(class_paths) + list(module_paths)
+
+
+def run_program(root, main_class, project=None, extra=(), print_cp=False):
+    # No silent auto-recovery: a broken language server must stay visible so the
+    # user knows it needs repairing. Report the reason and the exact fix.
+    try:
+        full = prepare_run(root, main_class, project)
+    except Exception as exc:  # noqa: BLE001
+        log("run failed: %s" % exc)
+        log("the Java language server did not answer: run `ttt-java recover`,")
+        log("or click the status bar item \"Java\" and confirm the repair.")
+        return 1
+    if print_cp:
+        print(os.pathsep.join(full))
+    # this process never started the daemon, so resolve the JDK here as well
+    problem = resolve_toolchain()
+    if problem:
+        log(problem)
+        return 1
+    cmd = [JAVA, "-cp", os.pathsep.join(full), main_class] + list(extra)
+    log("run: %s (classpath %d entries, java %s)" % (main_class, len(full), JAVA))
+    os.execv(JAVA, cmd)
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.stderr.write(
+            "usage: ttt-java {lsp|dap|daemon|run|guess|preflight|recover} ...\n"
+            "  lsp                      language server (for lsp.servers)\n"
+            "  dap                      debug adapter (for debug.adapters)\n"
+            "  run <mainClass> [project] [-- args...]   run without debugger\n"
+            "  guess <file.java>        print the fully qualified main class\n"
+            "  jdk <major>              print JAVA_HOME of an installed JDK\n"
+            "  setup [--settings FILE] [--force]   add lsp/debug entries to settings\n"
+            "  preflight                exit 1 when a daemon is broken or stale\n"
+            "  recover [--hard]         kill daemons, clear state (--hard also\n"
+            "                           drops the JDT LS workspace and re-imports)\n")
+        return 2
+    command = argv[1]
+    if command == "jdk":
+        if len(argv) < 3:
+            # no argument: the JDK the language server itself runs on
+            problem = resolve_toolchain()
+            if problem:
+                sys.stderr.write(problem + "\n")
+                return 1
+            print(os.path.dirname(os.path.dirname(JAVA)))
+            return 0
+        raw = argv[2]
+        if raw.startswith("1."):        # 1.8 style
+            raw = raw.split(".")[1]
+        major = re.sub(r"[^0-9].*$", "", raw) or raw
+        home = find_jdk_for(int(major)) if str(major).isdigit() else None
+        if not home:
+            sys.stderr.write("no JDK %s found (looked in ttt settings, JAVA_HOME, "
+                             "~/.jdks, /usr/lib/jvm, ~/.sdkman)\n" % major)
+            return 1
+        print(home)
+        return 0
+    if command == "setup":
+        opts = argv[2:]
+        settings_file = None
+        if "--settings" in opts:
+            idx = opts.index("--settings")
+            if idx + 1 < len(opts):
+                settings_file = opts[idx + 1]
+        return setup(settings_file, force="--force" in opts)
+    if command == "preflight":
+        return preflight()
+    if command == "recover":
+        return recover(hard="--hard" in argv, quiet="--quiet" in argv)
+    if command in ("run", "guess"):
+        root = os.environ.get("TTT_JAVA_ROOT") or find_project_root(os.getcwd())
+        root = os.path.abspath(root)
+    else:
+        root = os.path.abspath(argv[2] if len(argv) > 2 else os.getcwd())
+    if command == "lsp":
+        return run_lsp(root)
+    if command == "dap":
+        return run_dap(root)
+    if command == "daemon":
+        run_daemon(root, argv[3] if len(argv) > 3 else "")
+        return 0
+    if command == "guess":
+        if len(argv) < 3:
+            sys.stderr.write("usage: ttt-java guess <file.java>\n")
+            return 2
+        name = guess_main_class(argv[2])
+        if not name:
+            sys.stderr.write("cannot derive a class name from %s\n" % argv[2])
+            return 1
+        print(name)
+        return 0
+    if command == "run":
+        if len(argv) < 3:
+            sys.stderr.write("usage: ttt-java run <mainClass> [project] [-- args...]\n")
+            return 2
+        rest = argv[2:]
+        extra = []
+        if "--" in rest:
+            cut = rest.index("--")
+            rest, extra = rest[:cut], rest[cut + 1:]
+        main_class = rest[0]
+        project = rest[1] if len(rest) > 1 else None
+        return run_program(root, main_class, project, extra)
+    sys.stderr.write("unknown command %r\n" % command)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
